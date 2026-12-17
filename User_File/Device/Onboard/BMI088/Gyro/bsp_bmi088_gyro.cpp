@@ -10,7 +10,7 @@
  *   ② 时间戳延时接口对齐本工程：
  *      Namespace_SYS_Timestamp::Delay_Millisecond(n) → Sys_Delay_S(n/1000)
  *   ③ 显式包含 <math.h>（fabsf）、<stddef.h>（offsetof）、alg_basic.h
- *      （Basic_Math_Is_Invalid_Float / BASIC_MATH_DEG_TO_RAD）
+ *      （BASIC_MATH_DEG_TO_RAD）
  *   ④ 去掉 stm32h7xx_hal.h
  * ────────────────────────────────────────────────────────────────────
  */
@@ -173,12 +173,6 @@ bool Class_BMI088_Gyro::Init()
         }
     }
 
-    // 中断脚：推挽、高有效、上升沿（和上面 INT3_INT4_IO_CONF 的配置必须一致）
-    GPIO_InitTypeDef gpio_init = {};
-    gpio_init.Pin = BMI088_GYRO_INT_Pin;
-    gpio_init.Mode = GPIO_MODE_IT_RISING;
-    gpio_init.Pull = GPIO_NOPULL;
-    HAL_GPIO_Init(BMI088_GYRO_INT_GPIO_Port, &gpio_init);
     return true;
 }
 
@@ -321,15 +315,11 @@ uint8_t Class_BMI088_Gyro::SPI_RxCallback(const uint64_t &__Ready_Timestamp_Us)
                                               static_cast<uint16_t>(i) *
                                                   BMI088_GYRO_FIFO_FRAME_SIZE];
             const Class_Matrix_f32<3, 1> gyro = Decode_Gyro_Frame(frame);
-            const bool invalid_float =
-                Basic_Math_Is_Invalid_Float(gyro[0][0]) ||
-                Basic_Math_Is_Invalid_Float(gyro[1][0]) ||
-                Basic_Math_Is_Invalid_Float(gyro[2][0]);
             const bool outlier =
                 fabsf(gyro[0][0]) >= BMI088_GYRO_OUTLIER_ABSOLUTE_THRESHOLD ||
                 fabsf(gyro[1][0]) >= BMI088_GYRO_OUTLIER_ABSOLUTE_THRESHOLD ||
                 fabsf(gyro[2][0]) >= BMI088_GYRO_OUTLIER_ABSOLUTE_THRESHOLD;
-            const bool valid = !invalid_float && !outlier;
+            const bool valid = !outlier;
             if (outlier)
             {
                 BMI088_Gyro_Outlier_Counter++;
@@ -452,10 +442,6 @@ Class_Matrix_f32<3, 1> Class_BMI088_Gyro::Decode_Gyro_Frame(
     const uint8_t *__Frame) const
 {
     Class_Matrix_f32<3, 1> gyro;
-    if (__Frame == nullptr)
-    {
-        return gyro;
-    }
 
     const int16_t raw_x = static_cast<int16_t>(
         static_cast<uint16_t>(__Frame[0]) |

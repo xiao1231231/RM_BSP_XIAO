@@ -1,6 +1,22 @@
 # DJI 电机自检与 GM6020 上板检查
 
-主机自检直接编译工程中的 `dji_motor.cpp`、PID 和数学代码，仅替换 CAN 收发、时间读取与 CMSIS 中断接口。它不验证硬件接线或真实中断时序，也不接入 STM32 固件构建。
+## CAN BSP 独立主机自检
+
+```powershell
+python tests/run_can_selftest.py --cxx D:\mingw64\bin\g++.exe
+```
+
+直接编译生产 `bsp_can.cpp`，由 `tests/can_host/stm32f4xx_hal.h` 和 `test_can.cpp` 替换 HAL、寄存器和 CMSIS 边界。各组测试在独立进程中运行，避免注册表及 bus-off 历史状态相互影响；不修改生产源码或调用真实 CAN 硬件。
+
+覆盖双总线过滤器、通知及初始化失败路径，32 项注册容量与原中断状态恢复，同 ID 跨 CAN 隔离、同总线多接收者、未匹配/扩展/远程帧筛除、FIFO 排空和读取失败退出；发送覆盖 1～8 字节与零填充、非法长度、邮箱满、提交失败、恢复重试、临界区内提交、提交/完成独立计数；错误覆盖三个邮箱、FIFO0 溢出、不重复计数和保留其他错误位；巡检覆盖双总线 bus-off 边沿、恢复后再次进入，以及 LEC 1～6 的保存和 0/7 不覆盖历史记录。
+
+测试验证软件行为及中断屏蔽接口的使用，不模拟 RTOS 任务切换、真实中断时序、自动恢复时序或总线负载。bus-off 与 LEC 使用周期采样，可能漏过两次采样间的状态变化。接口沿用启动阶段注册、有效 CAN1/CAN2 句柄、有效回调/缓冲区和合法标准 ID 的约定；发送支持 1～8 字节、不排队，返回成功表示提交到邮箱。
+
+`tests/host_include/stm32f4xx_hal.h` 只为现有电机控制测试提供最小句柄类型，适配 BSP 头文件直接包含 HAL 的变化；它不替代上述 CAN 专用测试边界。
+
+## DJI 电机自检
+
+主机自检直接编译独立的 `dji3508.cpp`、`dji6020.cpp`、各自控制模块及 PID/IIR，仅替换 CAN 收发、时间读取与 CMSIS 中断接口。它不验证硬件接线或真实中断时序，也不接入 STM32 固件构建。
 
 在工程根目录运行：
 
@@ -8,9 +24,27 @@
 python tests/run_dji_motor_selftest.py --cxx D:\mingw64\bin\g++.exe
 ```
 
-覆盖反馈正负值、转速换算、角度过零、非法帧、型号/编号校验、零目标速度闭环、创建失败、四组报文、限幅、超时清 PID、5 ms 超时及恢复。生成的程序放在已忽略的 `build/host_tests`。
+覆盖全部合法编号和槽位、反馈正负值、报文识别、原始电流限幅及截断、GM6020 保留槽位、输出轴换算、首次反馈位置为零、正反向跨零、独立 PID 历史、零速度制动、5 ms 超时边界、恢复和接收注册失败。
 
-## SMC 与云台控制自检
+两套控制模块同时链接运行，检查实际配置的分组报文、发送失败后继续其他组和下周期重试。另在 `build/host_tests` 生成仅替换配置表的控制源码副本，验证同型号同编号跨 CAN 隔离、交错配置及多个控制组；生产源码保持原样。纯协议测试只提供协议目录和标准库头文件。
+
+入口运行 `test_dji3508_protocol.cpp`、`test_dji6020_protocol.cpp`、`test_dji_split.cpp`。旧 `test_dji_motor.cpp` 保留为历史测试，不再由此入口编译。生成的程序放在已忽略的 `build/host_tests`。
+
+当前固件配置：CAN1 上 3508 编号 1～4、减速比 19.2；GM6020 编号 5、6、减速比 1。CAN 和 PID 参数分别在两个控制模块的 `Motor_Configs` 中。位置反馈为输出轴累计 `rad`，首帧建立零点；速度为输出轴 `rpm`。主机自检通过后仍需上板确认反馈、速度跟随和实际 CAN 负载。
+
+## DM4310 跨 CAN 自检
+
+```powershell
+python tests/run_dm4310_selftest.py --cxx D:\mingw64\bin\g++.exe
+```
+
+编译真实 DM4310 协议、控制和 PID/IIR，仅替换 CAN、时间和 CMSIS 边界。在构建目录生成配置表副本：CAN1、CAN2 各一台控制 ID 为 `0x05`、反馈 ID 为 `0x15` 的电机，分别使用不同 PID 参数；固件配置表保持原样。
+
+覆盖接收注册、反馈快照和目标隔离、速度 PID、MIT、失能/使能、清错及提交失败重试、每拍每台一帧、50 ms 超时边界及单台反馈恢复。本机测试不能证明真实总线时序或电机响应。
+
+## SMC 与云台控制自检（历史版本）
+
+以下云台测试、默认值和上板步骤属于旧接口版本；云台源文件当前已移除，测试尚未迁移，不能作为本次独立 DJI 模块的验证入口。
 
 ```powershell
 python tests/run_gimbal_selftest.py --cxx D:\mingw64\bin\g++.exe
@@ -30,7 +64,7 @@ python tests/run_gimbal_selftest.py --cxx D:\mingw64\bin\g++.exe
 - `Motor_Task` 调用 `Gimbal_Init()`、`Gimbal_Update()`；修改目标用 `Gimbal_Set_Target_Angle_Deg()`，同样由控制任务调用。
 - USB 等其他任务调用 `Gimbal_Get_Debug_Snapshot()`；仅在返回 `true` 时使用数据。
 
-## 当前上板默认值
+## 旧云台版本上板默认值
 
 - CAN1 创建四个 3508（ID 1～4）和两个 GM6020（拨码 ID 5、6）。主机自检中的 ID 是协议测试样例，与此上板配置独立。
 - GM6020 的速度 PID 在 `System_Init()` 中：ID 5 为 15/0/0，ID 6 为 0/0/0。被云台接管的电机使用直接电流控制，不经过速度 PID。
@@ -41,7 +75,7 @@ python tests/run_gimbal_selftest.py --cxx D:\mingw64\bin\g++.exe
 - USB 当前通过 `Attitude_Get_Snapshot()` 输出同一帧的六项 IMU 数据：`Roll,Pitch,Yaw,GyroX,GyroY,GyroZ`。前三项为 VQF 解算的姿态角（度），后三项为安装机体系角速度（未扣零偏，度/秒）；当前 `Face_Down=false`，正常摆放，三轴与传感器轴一致。保留三位小数，格式为 `data:...`，每 5 ms 尝试发送一次，姿态无效或样本过期时不输出。
 - `Get_Out_Current()` 和反馈 `Torque_Current` 都是原始数值。GM6020 控制指令 ±16384 对应 ±3 A；此控制比例不能直接当成反馈电流换算比例。
 
-## 由用户执行的实机验证
+## 旧云台版本实机验证记录
 
 1. 确认 GM6020 固件 >= 1.0.11.2，在 RoboMaster Assistant >= 2.7 打开电流环开关，并核对 CAN1 接线和拨码 ID。
 2. 调用 `Get_Feedback_Snapshot()` 观察 ID 5、6：`Received` 应为真，`Sequence` 持续增加，角度与 rpm 更新。ID 5/6 的反馈地址应为 `0x209/0x20A`。
@@ -60,7 +94,33 @@ python tests/run_imu_mounting_selftest.py --cxx D:\mingw64\bin\g++.exe
 
 直接编译生产使用的安装坐标变换和 VQF，检查正常摆放重力下带小水平扰动的多组启动姿态、滤波器复位、传感器/安装坐标零偏往返及正反向偏航。此主机自检不模拟真实 BMI088 噪声或板上安装方向；需上板确认 USB 的角速度轴向和云台控制方向。
 
-## DT7 底盘控制主机自检
+## 时间戳独立主机自检
+
+```powershell
+python tests/run_timestamp_selftest.py --cxx D:\mingw64\bin\g++.exe
+```
+
+编译真实 `sys_timestamp.cpp`，以专用 DWT/CMSIS 寄存器替身控制读数和递增步长。另将 C 调用文件按 C11 编译并链接到 C++ 实现，检查公开头文件独立性及 C 链接兼容。
+
+覆盖初始化及使能位、168/84 MHz 换算、独立时间差状态、不足一微秒的周期保留、多次跨零累计、中断状态恢复，以及零延时、微秒/秒忙等循环在普通和跨零情况下的退出条件。替身按读取次数推进计数，只验证软件逻辑，不代表实际延时精度或真实中断时序已经通过验证。
+
+当前实现按整 MHz 主频换算，运行期间保持主频不变；两次绝对时间累计和每个调用方的时间差测量间隔均须小于一个 32 位周期。保留系统服务任务每 1 ms 的累计调用。忙等延时由调用方保证参数合法，单次换算出的周期数须小于 `2^32`；168 MHz 下约为 25.57 秒。
+
+## DT7 独立主机自检
+
+```powershell
+python tests/run_dt7_selftest.py --cxx D:\mingw64\bin\g++.exe
+```
+
+直接编译真实 `dt7.cpp`，复用主机 CMSIS 替身，在构建目录生成只声明 `huart3` 的串口头文件。测试只替换 UART 注册、时间和 CMSIS 边界，不依赖旧底盘或云台。
+
+覆盖固定 USART3 绑定、未接收状态、四通道位拼接、中心转换、±660 边界、每一路越界和错误长度不更新旧数据、左右拨杆编码、鼠标有符号极值、键盘完整 16 位、保留字段、BSP 缓冲复用、快照独立性、100 ms 超时边界、保留最后数据及重新接收恢复。当前驱动不包含 `Sequence`，拨杆和鼠标按键原样保存。
+
+此测试验证软件行为。实际摇杆方向、物理左右拨杆、键盘位图、USART3/DMA 接收和真实中断时序仍需上板确认。
+
+## DT7 底盘控制主机自检（历史版本）
+
+底盘源文件已移除，以下入口尚未迁移到新的 `DT7_Init()` 接口，保留为历史测试说明。
 
 ```powershell
 python tests/run_chassis_selftest.py --cxx D:\mingw64\bin\g++.exe

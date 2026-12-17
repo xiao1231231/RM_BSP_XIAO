@@ -1,18 +1,3 @@
-/**
- * @file    BMI088_Task.cpp
- * @brief   消费陀螺软件样本队列，逐帧运行 VQF 并发布姿态
- *
- * @note    来源：H7_BSP（zzm）。任务的创建由 CubeMX 生成的 Core/Src/freertos.c
- *          负责（osThreadNew(BMI088_Task, ...)），本文件只提供实现 ——
- *          覆盖 freertos.c 中的同名 __weak 入口。
- *
- * @note    SPI 完成中断解析 FIFO、入队并通知本任务；IMU_Service_Task 负责
- *          周期通信服务和 FIFO 续传，本任务负责解算与姿态发布。
- *          软件队列数组长 128，最多存 127 帧；队列满时丢弃新样本并计数。
- */
-
-/* Includes ------------------------------------------------------------------*/
-
 #include "bsp_bmi088.h"
 #include "sys_attitude.h"
 #include "cmsis_os2.h"

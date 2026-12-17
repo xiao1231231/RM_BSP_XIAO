@@ -1,20 +1,7 @@
-/**
- * @file    key.cpp
- * @brief   用户按键实现（消抖 + 长按检测，见 .h）
- *
- * @note    消抖策略：原始电平必须连续稳定 KEY_DEBOUNCE_MS 才确认切换。
- *          长按策略：按下沿开始计时，按满 KEY_LONG_PRESS_MS 触发一次；
- *          提前松开 = 放弃（普通短按，不产生事件）。
- *          计时用 RTOS 毫秒节拍（本模块时序都是毫秒级，不需要微秒精度，
- *          且 osKernelGetTickCount 是纯变量读取，比 Sys_Get_Micros 便宜）。
- */
-
 #include "key.h"
-
-#include "main.h"       /* KEY_Pin / KEY_GPIO_Port —— CubeMX 标签 */
-#include "cmsis_os2.h"  /* osKernelGetTickCount */
-
-/* PA0 上拉输入、按键接地：按下 = 低电平 */
+#include "main.h"
+#include "cmsis_os2.h"
+//按键PA0 上拉输入，按下是低电平
 static inline bool Key_Is_Pressed(void)
 {
     return HAL_GPIO_ReadPin(KEY_GPIO_Port, KEY_Pin) == GPIO_PIN_RESET;
@@ -29,7 +16,8 @@ static volatile bool s_LongPress_Event = false;
 
 void Key_Init(void)
 {
-    /* GPIO（上拉输入）已由 CubeMX 生成的 MX_GPIO_Init() 配置，无额外动作 */
+    //不需要写东西，为了在system_init里面的格式对其所以写个这个
+    //单纯为了好看
 }
 
 void Key_Service(void)

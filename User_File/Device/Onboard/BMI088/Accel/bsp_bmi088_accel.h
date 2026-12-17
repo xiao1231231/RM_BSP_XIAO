@@ -92,8 +92,6 @@ public:
 
     uint32_t Get_Temperature_Outlier_Counter() const;
 
-    uint32_t Get_Accel_Invalid_Counter() const;
-
     Struct_BMI088_Accel_Temperature_State Get_Temperature_State() const;
 
     bool Get_Temperature_Valid_Flag() const;
@@ -183,8 +181,6 @@ protected:
     /* ── 内部函数 ── */
 
     void Read_Single_Register(const uint8_t &Register_Address) const;
-
-    void Read_Multi_Register(const uint8_t &Register_Address, const uint32_t &Rx_Length) const;
 
     void Write_Single_Register(const uint8_t &Register_Address, const uint8_t *Tx_Data_Buffer) const;
 };

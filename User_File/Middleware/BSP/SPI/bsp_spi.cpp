@@ -4,7 +4,7 @@
  *
  * @note    来源：H7_BSP（USTC-RoboWalker / yssickjgd）的 Middleware/BSP/SPI。
  *
- * ── 相对 H7 原版的移植改动（只有这些，其余逐行照搬）──────────────────
+ * ── 相对 H7 原版的移植改动──────────────────
  *   ① 去掉 `__attribute__((section(".dma_buffer"), aligned(32)))`：
  *      `.dma_buffer` 是 H7 链接脚本里的段（放非缓存内存，配合 D-Cache）。
  *      F407 没有 D-Cache，这个段在本工程的链接脚本里也不存在 —— 留着反而会让
@@ -53,12 +53,12 @@ static Struct_SPI_Manage_Object *SPI_Get_Manage_Object(SPI_HandleTypeDef *hspi)
  */
 void SPI_Capture_Timeout_Snapshot(SPI_HandleTypeDef *hspi, uint32_t Elapsed_Us)
 {
-    if (hspi == nullptr || hspi->Instance != SPI1)
+    Struct_SPI_Manage_Object *manage_object = SPI_Get_Manage_Object(hspi);
+    if (manage_object == nullptr)
     {
         return;
     }
 
-    Struct_SPI_Manage_Object *manage_object = SPI_Get_Manage_Object(hspi);
     DMA_HandleTypeDef *rx_dma = hspi->hdmarx;
     DMA_HandleTypeDef *tx_dma = hspi->hdmatx;
     DMA_Stream_TypeDef *rx_stream = rx_dma != nullptr
@@ -97,10 +97,8 @@ void SPI_Capture_Timeout_Snapshot(SPI_HandleTypeDef *hspi, uint32_t Elapsed_Us)
     SPI1_Timeout_Snapshot.HAL_Error_Code = hspi->ErrorCode;
     SPI1_Timeout_Snapshot.HAL_Tx_Xfer_Count = hspi->TxXferCount;
     SPI1_Timeout_Snapshot.HAL_Rx_Xfer_Count = hspi->RxXferCount;
-    SPI1_Timeout_Snapshot.Manager_Tx_Length =
-        manage_object != nullptr ? manage_object->Tx_Buffer_Length : 0U;
-    SPI1_Timeout_Snapshot.Manager_Rx_Length =
-        manage_object != nullptr ? manage_object->Rx_Buffer_Length : 0U;
+    SPI1_Timeout_Snapshot.Manager_Tx_Length = manage_object->Tx_Buffer_Length;
+    SPI1_Timeout_Snapshot.Manager_Rx_Length = manage_object->Rx_Buffer_Length;
     SPI1_Timeout_Snapshot.HAL_State = static_cast<uint8_t>(hspi->State);
     SPI1_Timeout_Snapshot.HAL_Lock = static_cast<uint8_t>(hspi->Lock);
     SPI1_Timeout_Snapshot.RX_DMA_State =
@@ -108,7 +106,7 @@ void SPI_Capture_Timeout_Snapshot(SPI_HandleTypeDef *hspi, uint32_t Elapsed_Us)
     SPI1_Timeout_Snapshot.TX_DMA_State =
         tx_dma != nullptr ? static_cast<uint8_t>(tx_dma->State) : 0U;
     SPI1_Timeout_Snapshot.Transaction_Active =
-        manage_object != nullptr && manage_object->Transaction_Active ? 1U : 0U;
+        manage_object->Transaction_Active ? 1U : 0U;
     SPI1_Timeout_Snapshot.NVIC_Pending_Bits = pending_bits;
     SPI1_Timeout_Snapshot.NVIC_Active_Bits = active_bits;
     SPI1_Timeout_Snapshot.Reserved = 0U;
@@ -125,11 +123,6 @@ void SPI_Capture_Timeout_Snapshot(SPI_HandleTypeDef *hspi, uint32_t Elapsed_Us)
  */
 static bool SPI_Try_Acquire_Transaction(Struct_SPI_Manage_Object *manage_object)
 {
-    if (manage_object == nullptr)
-    {
-        return false;
-    }
-
     const uint32_t primask = __get_PRIMASK();
     __disable_irq();
     const bool acquired = !manage_object->Transaction_Active;
@@ -149,7 +142,7 @@ static bool SPI_Try_Acquire_Transaction(Struct_SPI_Manage_Object *manage_object)
 /** 把片选拉回"未选中"（电平与 Activate_Level 相反） */
 static void SPI_Deactivate_Chip_Select(Struct_SPI_Manage_Object *manage_object)
 {
-    if (manage_object != nullptr && manage_object->Activate_GPIOx != nullptr)
+    if (manage_object->Activate_GPIOx != nullptr)
     {
         HAL_GPIO_WritePin(manage_object->Activate_GPIOx, manage_object->Activate_GPIO_Pin,
                           manage_object->Activate_Level == GPIO_PIN_SET ? GPIO_PIN_RESET : GPIO_PIN_SET);
@@ -159,11 +152,6 @@ static void SPI_Deactivate_Chip_Select(Struct_SPI_Manage_Object *manage_object)
 /** 释放事务占用，清掉本次的记录 */
 static void SPI_Release_Transaction(Struct_SPI_Manage_Object *manage_object)
 {
-    if (manage_object == nullptr)
-    {
-        return;
-    }
-
     manage_object->Activate_GPIOx = nullptr;
     manage_object->Activate_GPIO_Pin = 0;
     manage_object->Tx_Buffer_Length = 0;

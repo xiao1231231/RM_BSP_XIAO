@@ -28,31 +28,11 @@ static struct Struct_UART_Manage_Object *uart_get_object(UART_HandleTypeDef *hua
 }
 
 /**
- * @brief 关掉 RX DMA 的"半传输"中断
- *
- * @note  ★ 必须放在【每次启动接收之后】调用
- *        原因：HAL_UARTEx_ReceiveToIdle_DMA() 内部会设置
- *        hdmarx->XferHalfCpltCallback，而 HAL_DMA_Start_IT() 只要看到
- *        这个回调非空就会重新打开 HTIE（stm32f4xx_hal_dma.c 第 481 行）。
- *        在启动接收【之前】关，等于白关。
- *
- * @note  半传输事件不是帧边界，回调里本来也会过滤掉，所以这只是省掉
- *        多余的中断开销，不影响功能。
- */
-static void uart_disable_rx_ht_irq(UART_HandleTypeDef *huart)
-{
-    if (huart->hdmarx != NULL)
-    {
-        __HAL_DMA_DISABLE_IT(huart->hdmarx, DMA_IT_HT);
-    }
-}
-
-/**
  * @brief 启动一轮 RX DMA 接收 —— 三个调用点共用的唯一实现
  *
  * @note  "启动接收"是两个动作，缺一不可：
  *        ① HAL_UARTEx_ReceiveToIdle_DMA() —— 启动 DMA + IDLE 中断
- *        ② uart_disable_rx_ht_irq()       —— 关掉半传输中断（① 内部会把它重新打开）
+ *        ② 关闭 DMA_IT_HT       —— 关掉半传输中断（① 内部会把它重新打开）
  *        ★ 顺序不能反，先关再启动等于白关。
  *
  *        这套动作原来在 UART_Init / RxEventCallback / 看门狗【三个调用点】
@@ -64,16 +44,14 @@ static bool uart_start_receive(struct Struct_UART_Manage_Object *obj)
 {
     const uint32_t errors_before = obj->Rx_Error_Count;
 
-    if (HAL_UARTEx_ReceiveToIdle_DMA(obj->UART_Handler,
-                                     obj->Rx_Buffer_Active,
-                                     UART_BUFFER_SIZE) != HAL_OK)
+    if (HAL_UARTEx_ReceiveToIdle_DMA(obj->UART_Handler, obj->Rx_Buffer_Active, UART_BUFFER_SIZE) != HAL_OK)
     {
         obj->Rx_Error_Count++;
         obj->Rx_Restart_Pending = true;
         return false;
     }
 
-    uart_disable_rx_ht_irq(obj->UART_Handler);
+    __HAL_DMA_DISABLE_IT(obj->UART_Handler->hdmarx, DMA_IT_HT);
 
     /* ★ 只有"启动过程中没有新错误发生"才撤销重启请求。
      *   反例（不加这层保护的竞态）：启动刚成功、还没清标志时来了一个接收错误，

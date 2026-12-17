@@ -1,15 +1,13 @@
-//
-// Created by xiao on 2026/9/25.
-//
 #include "system_init.h"
-
 #include "usart.h"
 #include "can.h"
 #include "sys_timestamp.h"
 #include "bsp_uart.h"
 #include "bsp_can.h"
-#include "dji_motor.h"
-#include "dm4310.h"
+#include "dji3508_control.h"
+#include "dji6020_control.h"
+#include "dm4310_control.h"
+#include "dm4340_control.h"
 #include "dt7.h"
 #include "callback.h"
 #include "led.h"
@@ -36,8 +34,7 @@ void System_Init(void)
     UART_Init(&huart6, USART6_Frame_Callback);
 
     // USART3：DT7/DR16，连接 C 板专用 DBUS 接口
-    DT7_Init(&huart3);
-
+    DT7_Init();
     /* USB 虚拟串口（CDC）：发送走 USB_Transmit；接收回调先给占位计数
      * （usb_frame_count，验证收链路活着），接上位协议时替换。
      * 调度器启动前在这里显式调用 USB_Init，初始化不依赖生成任务的弱入口。 */
@@ -54,42 +51,27 @@ void System_Init(void)
         Buzzer_Beep(2000.0f, 0.5f);
     }
 
-    /* DJI 3508 ×4：一个函数 + 编号枚举建齐，PID 参数集中在这里调。
-     * ⚠️ 电调自身的 ID 必须和编号一致（上电"滴"声次数 = 当前编号），
-     *    这块板上的电调实测是 3 号；其余电调接上后同样要先核对编号。 */
-    // 3508、GM6020 共用此总线；创建电机前选择 &hcan1 或 &hcan2。
-    DJI_Motor_Init(&hcan1);
-    DJI_Motor_Create(DJI_MOTOR_1, 38.0f, 15.0f, 0.0f);
-    DJI_Motor_Create(DJI_MOTOR_2, 25.0f, 16.0f, 0.0f);
-    DJI_Motor_Create(DJI_MOTOR_3, 20.0f, 13.0f, 0.0f);
-    DJI_Motor_Create(DJI_MOTOR_4, 20.0f, 15.0f, 0.0f);
+    //3508和6020的初始化
+    // CAN、编号、减速比和 PID 参数分别由控制模块配置表提供
+    const bool m3508_ready = DJI_M3508_Init();
+    const bool gm6020_ready = DJI_GM6020_Init();
 
-    /* GM6020 ×2，拨码 ID 为 5、6，使用电机内部电流环。
-     * gimbal_config.h 的 Motor_Id 选中的电机由 Gimbal_Update 设置电流目标。
-     * 另一台由 Motor_Task 设置速度目标；速度 PID 参数在这里配置。
-     * 固件 >= 1.0.11.2，用 RoboMaster Assistant >= 2.7 开启电流环开关。 */
-    Class_DJI_Motor *gm6020_5 = DJI_Motor_Create(
-        DJI_MOTOR_5, 15.0f, 0.0f, 0.0f, DJI_MOTOR_TYPE_GM6020);
-    Class_DJI_Motor *gm6020_6 = DJI_Motor_Create(
-        DJI_MOTOR_6, 0.0f, 0.0f, 0.0f, DJI_MOTOR_TYPE_GM6020);
-    if (gm6020_5 == nullptr || gm6020_6 == nullptr)
+    if (!m3508_ready || !gm6020_ready)
     {
         Buzzer_Beep(2000.0f, 0.5f);
     }
 
-    // DM4310：映射范围必须与上位机一致；最后三项为主控速度 PID 的 Kp、Ki、Kd。
-    // PID 输入 rpm、输出 N·m，1kHz 运行；MIT 内置 Kp/Kd 置零，只发送扭矩。
-    // PID 输出量纲与 DJI 电流指令不同，增益数值需分别上板调整。
-    // 初始化只保存配置和注册反馈；设置速度目标后，周期控制自动使能。
-    // DM4310 的总线独立选择，可与 DJI 共用，也可使用另一路 CAN。
-    DM4310_Motor_Init(&hcan1);
-    if (DM4310_Motor_Create(0x05U, 0x15U,
-                            12.5f, 30.0f, 10.0f,
-                            0.05f, 0.0f, 0.0f) == nullptr)
+    // DM4310 参数集中在 dm4310_control.cpp 的配置表中
+    // 初始化配置和反馈接收，并提出使能请求
+    if (!DM4310_Motor_Init())
     {
         Buzzer_Beep(2000.0f, 0.5f);
     }
 
+    if (!DM4340_Motor_Init())
+    {
+        Buzzer_Beep(2000.0f, 0.5f);
+    }
     /* 姿态解算（SPI 层 + BMI088 + VQF）。放在调度器启动前 ——
      * 配置逐步读回校验并有限重试，初始化会阻塞。
      * 零偏优先加载 Flash；仅加载失败时执行约 1 秒开机静止标定，

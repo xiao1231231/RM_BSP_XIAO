@@ -1,53 +1,36 @@
-/**
- * @file    alg_filter_iir.cpp
- * @brief   一阶 IIR 低通滤波器实现
- *
- * @note    来源：H7_BSP（USTC-RoboWalker / zzm）。未做逻辑改动。
- */
-
-/* Includes ------------------------------------------------------------------*/
-
+//一阶低通滤波
 #include "alg_filter_iir.h"
-
 #include <cmath>
-
-/* Function prototypes -------------------------------------------------------*/
-
-void Class_Filter_IIR_First_Order::Init(
-    const float &__Cutoff_Frequency,
-    const float &__Sampling_Frequency)
+//初始化各个变量
+void Class_Filter_IIR_First_Order::Init(float cutoff_frequency,float sample_frequency)
 {
-    if (__Cutoff_Frequency <= 0.0f || __Sampling_Frequency <= 0.0f)
+    //截至频率最大值取采样频率的一半
+    const float max_cutoff = sample_frequency / 2.0f;
+    //截止频率限幅
+    if (cutoff_frequency > max_cutoff)   {cutoff_frequency = max_cutoff;}
+    const float Pi = 3.14159265358979f;
+    Alpha = 1.0f - std::exp(-2.0f * Pi * cutoff_frequency / sample_frequency);
+    Out = 0;//清空输出为0
+    Has_Sample = false; //标记为首样本
+}
+//公式计算实现一阶低通滤波
+float Class_Filter_IIR_First_Order::Calculate(float input)
+{
+    //首次调用建立初值 以及标记首样本
+    if (!Has_Sample)
     {
-        // 参数无效时旁路滤波器（α=1 即直通），避免产生 NaN 或冻结输出。
-        Alpha = 1.0f;
+        Out = input;
+        Has_Sample = true;
+        return Out;
     }
-    else
-    {
-        const float cutoff_frequency = Basic_Math_Constrain(
-            __Cutoff_Frequency,
-            0.0f,
-            __Sampling_Frequency / 2.0f);
-
-        Alpha = 1.0f - std::exp(
-                           -2.0f * PI * cutoff_frequency /
-                           __Sampling_Frequency);
-        Alpha = Basic_Math_Constrain(Alpha, 0.0f, 1.0f);
-    }
-
-    Now = 0.0f;
-    Out = 0.0f;
-    Initialized_Flag = false;
+    Out += Alpha * (input - Out);
+    return Out;
+}
+//把指定的值设置为上一拍的输出，方便下一拍从这里计算
+void Class_Filter_IIR_First_Order::Reset(float value)
+{
+    Out = value;
+    Has_Sample = true;   //一定要设置成true，不然又会进入到上面那个Calculate的函数把out又覆盖掉
 }
 
-void Class_Filter_IIR_First_Order::TIM_Calculate_PeriodElapsedCallback()
-{
-    if (!Initialized_Flag)
-    {
-        return;
-    }
 
-    Out += Alpha * (Now - Out);
-}
-
-/************************ COPYRIGHT(C) USTC-ROBOWALKER **************************/

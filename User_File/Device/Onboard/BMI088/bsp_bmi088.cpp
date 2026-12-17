@@ -638,9 +638,8 @@ void Class_BMI088::BMI088_Service_Transfer_Locked(const bool &Allow_Recovery)
             recovery_reason |= BMI088_SPI_RECOVERY_TEMPERATURE_TIMEOUT;
         }
 
-        const bool spi_error = (SPI_Manage_Object != nullptr) &&
-                               (SPI_Manage_Object->SPI_Handler != nullptr) &&
-                               (SPI_Manage_Object->SPI_Handler->ErrorCode != HAL_SPI_ERROR_NONE);
+        const bool spi_error = (spi_handler != nullptr) &&
+                               (spi_handler->ErrorCode != HAL_SPI_ERROR_NONE);
         if (spi_error)
         {
             recovery_reason |= BMI088_SPI_RECOVERY_HAL_ERROR;

@@ -47,7 +47,9 @@ extern volatile uint8_t Attitude_Bias_Source;
 void Attitude_Calibration_Request(void);
 
 /** Calibration_Task 每 1ms 推进标定：采样、检查、写 Flash，结果提交到 USB。
- *  Flash 保存为同步操作，擦写期间可能暂停任务执行，耗时需在目标板验证。 */
+ *  调用方保证标定期间 IMU 静止，不下发机构运动指令。
+ *  标定不专门改变 DM4310 的使能请求；Flash 同步保存期间允许控制任务暂停，
+ *  实际擦写耗时需在目标板验证。 */
 void Attitude_Calibration_Service(void);
 
 /** 姿态输出结构。除三轴姿态外，另带两项 VQF 独有的诊断量：零偏估计和静止标志 */

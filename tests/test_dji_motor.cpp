@@ -161,6 +161,14 @@ int main()
     integral.Control();
     assert(integral.Get_Out_Current() == 10);  // 超时清积分，反馈恢复后继续。
 
+    // 速度 → 电流 → 速度，返回速度环的第一拍不能继承旧积分。
+    integral.Set_Target_Current(25.0f);
+    integral.Control();
+    assert(integral.Get_Out_Current() == 25);
+    integral.Set_Target_Speed_Rpm(10.0f);
+    integral.Control();
+    assert(integral.Get_Out_Current() == 10);
+
     // 工厂、总线注册和分组发送均调用真实驱动。
     assert(DJI_Motor_Create(DJI_MOTOR_1, 1, 0, 0) == nullptr);
     DJI_Motor_Init(&bus);
@@ -200,11 +208,11 @@ int main()
     assert(DJI_Motor_Get(DJI_MOTOR_3, DJI_MOTOR_TYPE_GM6020) == nullptr);
 
     gm1->Set_Target_Speed_Rpm(1000);
-    assert(DJI_Motor_Any_Target_Active());
+    assert(DJI_Motor_Any_Control_Active());
     gm1->Set_Target_Speed_Rpm(0);
-    assert(!DJI_Motor_Any_Target_Active());
+    assert(!DJI_Motor_Any_Control_Active());
     DJI_Motor_Get(DJI_MOTOR_1)->Set_Target_Speed_Rpm(1000);
-    assert(DJI_Motor_Any_Target_Active());
+    assert(DJI_Motor_Any_Control_Active());
     DJI_Motor_Get(DJI_MOTOR_1)->Set_Target_Speed_Rpm(0);
 
     DJI_Motor_Control_Task();

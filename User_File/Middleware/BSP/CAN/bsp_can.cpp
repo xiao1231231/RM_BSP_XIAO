@@ -1,161 +1,184 @@
-/**
- * @file    bsp_can.cpp
- * @brief   CAN 通信层实现
- *
- * @note    接收模型：硬件过滤器全放行 → 报文都进 FIFO0 → 中断里
- *          按 (总线, ID) 匹配已注册的设备 → 调它的回调。
- *          发送模型：直接找空闲邮箱塞帧，三个邮箱都满就立刻返回 false、
- *          不做软件排队 —— 丢帧和重发策略属于应用层（本工程调用方是
- *          1kHz 周期重发的控制帧，选择下一周期再发）。
- */
-
 #include "bsp_can.h"
+#include "string.h"
 
-#include <string.h>
+//接收注册记录,仅在本文件内使用
+struct Struct_CAN_Device
+{
+    //接收者所在的CAN总线
+    CAN_HandleTypeDef *CAN_Handler;
 
-/* ── 设备注册表 ── */
-static Struct_CAN_Device can_devices[CAN_DEVICE_MAX];
+    //关注的标准报文ID
+    uint32_t Rx_ID;
 
-/* 数量是对中断的【发布点】：接收中断按它遍历注册表，
- * 所以它一变，前面的条目必须已经完整（见 CAN_Register_Device 的注释）。
- * volatile 保证中断里每次都真的去读内存。 */
-static volatile uint8_t can_device_count = 0;
+    //注册者的对象地址
+    void *Context;
 
-/* ── 总线健康 ── */
-volatile uint32_t can_bus_off_count = 0;
-volatile uint32_t can_last_lec = 0;
-volatile uint32_t can_tx_drop_count = 0;
-volatile uint32_t can_tx_submit_count = 0;
-volatile uint32_t can_tx_complete_count = 0;
-volatile uint32_t can_tx_arbitration_lost_count = 0;
-volatile uint32_t can_tx_error_count = 0;
-volatile uint32_t can_rx_overrun_count = 0;
-static bool can_in_bus_off[2] = {}; /* CAN1、CAN2 分别记录上一次状态 */
+    //收到匹配报文后的调用函数
+    void (*Callback)(void *context, uint8_t *data, uint16_t length);
+};
 
+//保存全部接收注册记录
+static Struct_CAN_Device can_devices[CAN_DEVICE_MAX] = {};
+
+//当前已经注册的记录数量
+static volatile uint32_t can_device_count = 0;
+
+//两条 CAN 的合计统计,对应头文件中的声明
+volatile uint32_t can_tx_submit_count = 0U;
+volatile uint32_t can_tx_complete_count = 0U;
+volatile uint32_t can_tx_drop_count = 0U;
+volatile uint32_t can_tx_arbitration_lost_count = 0U;
+volatile uint32_t can_tx_error_count = 0U;
+volatile uint32_t can_rx_overrun_count = 0U;
+volatile uint32_t can_bus_off_count = 0U;
+volatile uint32_t can_last_lec = 0U;
+
+//上一次巡检时，两条总线是否处于 bus-off 状态
+//下标 0 对应 CAN1，下标 1 对应 CAN2
+static bool can_in_bus_off[2] = {};
+
+//初始化CAN和过滤器，硬件决定哪些保温可以进入接收FIFO，这里先全部放行，后面由软件检查帧类型，再按总线和ID分发
 bool CAN_Init(CAN_HandleTypeDef *hcan)
 {
-    if (hcan == nullptr) { return false; }
-
-    /* ★ bxCAN 默认拒绝一切报文，不配过滤器 = 安静地什么都收不到。
-     *   掩码全 0 = 每一位都不比对 = 全部放行（设备少，软件按 ID 分发最简单） */
     CAN_FilterTypeDef filter = {};
-    filter.FilterMode           = CAN_FILTERMODE_IDMASK;
-    filter.FilterScale          = CAN_FILTERSCALE_32BIT;
-    filter.FilterIdHigh         = 0x0000;
-    filter.FilterIdLow          = 0x0000;
-    filter.FilterMaskIdHigh     = 0x0000;
-    filter.FilterMaskIdLow      = 0x0000;
+    //掩码模式，采用32位过滤器
+    filter.FilterMode = CAN_FILTERMODE_IDMASK;
+    filter.FilterScale = CAN_FILTERSCALE_32BIT;
+    //掩码全零：硬件先接收所有报文
+    filter.FilterIdHigh = 0U;
+    filter.FilterIdLow = 0U;
+    filter.FilterMaskIdHigh = 0U;
+    filter.FilterMaskIdLow = 0U;
+    //接收报文放入FIFO0
     filter.FilterFIFOAssignment = CAN_RX_FIFO0;
-    filter.FilterBank           = (hcan->Instance == CAN1) ? 0U : 14U;
-    filter.FilterActivation     = ENABLE;
-    filter.SlaveStartFilterBank = 14;
+    //CAN1使用第 0 组，CAN2 使用第 14 组
+    filter.FilterBank = (hcan->Instance == CAN1) ? 0U : 14U;
+    //从第 14 组开始分配给 CAN2
+    filter.SlaveStartFilterBank = 14U;
 
-    /* 三步都有返回值，且顺序不能改：
-     *   ① 过滤器必须在 Start 之前配好（Start 之后改过滤器要先进初始化模式）
-     *   ② 通知必须在 Start 之后开（没启动就没有报文可通知）
-     * 任一步失败，"能收能发"这个前提就不成立，必须让调用方看得见 ——
-     * 本工程在 System_Init 里蜂鸣报警，避免带着"看起来正常"的假象往下跑。 */
+    filter.FilterActivation = ENABLE;
+
     if (HAL_CAN_ConfigFilter(hcan, &filter) != HAL_OK)
     {
         return false;
     }
+    // 启动 CAN
     if (HAL_CAN_Start(hcan) != HAL_OK)
     {
         return false;
     }
-    if (HAL_CAN_ActivateNotification(hcan, CAN_IT_RX_FIFO0_MSG_PENDING |
-                                    CAN_IT_RX_FIFO0_OVERRUN |
-                                    CAN_IT_TX_MAILBOX_EMPTY) != HAL_OK)
+    // 开启接收、接收溢出和发送邮箱事件通知
+    if (HAL_CAN_ActivateNotification(hcan,CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_RX_FIFO0_OVERRUN | CAN_IT_TX_MAILBOX_EMPTY) != HAL_OK)
     {
+        // 通知开启失败，停止刚启动的 CAN
         (void)HAL_CAN_Stop(hcan);
         return false;
     }
-    // TX 中断入口在系统回调层，避免改写 CubeMX 生成区。
-    if (hcan->Instance == CAN1)
-    {
-        HAL_NVIC_SetPriority(CAN1_TX_IRQn, 5U, 0U);
-        HAL_NVIC_EnableIRQ(CAN1_TX_IRQn);
-    }
-    else if (hcan->Instance == CAN2)
-    {
-        HAL_NVIC_SetPriority(CAN2_TX_IRQn, 5U, 0U);
-        HAL_NVIC_EnableIRQ(CAN2_TX_IRQn);
-    }
     return true;
 }
 
-bool CAN_Register_Device(CAN_HandleTypeDef *hcan, uint32_t Rx_ID, void *Id,
-                         void (*Callback_Function)(void *Id, uint8_t *Data, uint16_t Length))
+bool CAN_Register_Device(CAN_HandleTypeDef *hcan, uint32_t rx_id, void *context, void (*callback)(void *context, uint8_t *data, uint16_t length))
 {
-    if (hcan == nullptr || Callback_Function == nullptr) { return false; }
-    if (can_device_count >= CAN_DEVICE_MAX)              { return false; }
+    if (can_device_count >= CAN_DEVICE_MAX)
+    {
+        return false;
+    }
 
-    /* ★ 先填字段，最后才发布数量。
-     *   CAN 接收中断随时可能进来（CAN_Init 里已经开着了），它按
-     *   can_device_count 遍历 —— 数量一旦可见，条目就必须是完整的。
-     *   写成 can_devices[can_device_count++] 的后果：中断读到半成品条目
-     *   （CAN_Handler 还是 nullptr），那一帧静默不派发。
-     *   不会崩，但丢帧不报错，属于最难查的那类问题。 */
-    Struct_CAN_Device *device = &can_devices[can_device_count];
-    device->CAN_Handler       = hcan;
-    device->Rx_ID             = Rx_ID;
-    device->Id                = Id;
-    device->Callback_Function = Callback_Function;
-    device->Rx_Count          = 0;
 
-    /* 写屏障：编译器不许把上面几笔写挪到数量自增之后 */
-    __DMB();
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+
+    //占下一个空位
+    Struct_CAN_Device &device = can_devices[can_device_count];
+    //保存接收者信息
+    device.CAN_Handler = hcan;
+    device.Rx_ID = rx_id;
+    device.Context = context;
+    device.Callback = callback;
+
+    //设备+1
     can_device_count++;
+
+    __set_PRIMASK(primask);
+
     return true;
 }
 
-bool CAN_Transmit(CAN_HandleTypeDef *hcan, uint32_t Tx_ID,
-                  const uint8_t *Data, uint8_t Length)
+void BSP_CAN_RxFifo0Callback(CAN_HandleTypeDef *hcan)
 {
-    if (hcan == nullptr || Data == nullptr || Length == 0 || Length > 8)
-    {
-        return false;
-    }
-    if (Tx_ID > 0x7FFU)                                /* 标准帧只有 11 位 ID */
-    {
-        return false;
-    }
-    if (HAL_CAN_GetTxMailboxesFreeLevel(hcan) == 0U)   /* 3 个邮箱全在飞 */
-    {
-        /* 观测点：正常时应恒不涨。持续上涨 = 总线拥塞 / 没接电调 /
-         * 接线接触不良 —— 之前这里静默返回 false，发送侧零痕迹可查 */
-        can_tx_drop_count++;
-        return false;
-    }
+    CAN_RxHeaderTypeDef header = {};
+    //header表示ID、帧类型、数据长度等信息
+    uint8_t data[8] = {};
 
+    //如果FIFO0中还有报文就继续取
+    while (HAL_CAN_GetRxFifoFillLevel(hcan, CAN_RX_FIFO0) > 0)
+    {
+        //取出一帧，分别保存报文头和数据
+        if (HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &header, data) != HAL_OK)
+        {
+            return;
+        }
+        //只处理标准数据帧
+        if (header.IDE != CAN_ID_STD || header.RTR != CAN_RTR_DATA)
+        {
+            continue;
+        }
+        //遍历接收注册表
+        for (uint32_t i = 0U; i < can_device_count; i++)
+        {
+            const Struct_CAN_Device &device = can_devices[i];
+            //总线和报文 ID 都匹配，才交给这个接收者
+            if (device.CAN_Handler->Instance == hcan->Instance && device.Rx_ID == header.StdId)
+            {
+                device.Callback(device.Context, data, header.DLC);
+            }
+        }
+    }
+}
+
+bool CAN_Transmit(CAN_HandleTypeDef *hcan,uint32_t tx_id,const uint8_t *data,uint8_t length)
+{
+    // 当前接口支持 1～8 字节
+    if (length == 0U || length > 8U)
+    {
+        return false;
+    }
     CAN_TxHeaderTypeDef header = {};
-    header.StdId  = Tx_ID;
-    header.IDE    = CAN_ID_STD;          /* 标准 ID（电调只用 11 位） */
-    header.RTR    = CAN_RTR_DATA;        /* 数据帧 */
-    header.DLC    = Length;
+    header.StdId = tx_id;
+    header.IDE = CAN_ID_STD;
+    header.RTR = CAN_RTR_DATA;
+    header.DLC = length;
     header.TransmitGlobalTime = DISABLE;
 
-    /* ★ 必须是 8 字节的实体，不能只给 Length 字节：
-     *   HAL 无论 DLC 填多少，都会把 aData[0..7] 整个读一遍去填 TDLR/TDHR，
-     *   传短缓冲就是从栈上越界读。（"避免 const 强转"不是理由 —— HAL 本来就收 const） */
+    // 准备完整的 8 字节缓冲区
     uint8_t buffer[8] = {};
-    memcpy(buffer, Data, Length);
-
-    /* ★ 最后一个参数是 HAL 的【输出】参数：它把选中的邮箱号写回来
-     *   （stm32f4xx_hal_can.c:1285 的 *pTxMailbox = ...，在组帧之前就写）。
-     *   传 nullptr 就是往地址 0 写 —— Flash 启动映射下这个写会被悄悄丢掉，
-     *   所以以前"看起来能跑"，但它是未定义行为，换启动模式就变成改内存。 */
+    memcpy(buffer, data, length);
+    bool submitted = false;
     uint32_t mailbox = 0U;
-    if (HAL_CAN_AddTxMessage(hcan, &header, buffer, &mailbox) != HAL_OK)
+
+    const uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+
+    if (HAL_CAN_GetTxMailboxesFreeLevel(hcan) == 0U)
     {
-        return false;
+        // 邮箱已满，本次不提交
+        can_tx_drop_count++;
     }
-    can_tx_submit_count++;
-    return true;
+    else if (HAL_CAN_AddTxMessage(hcan, &header, buffer, &mailbox) == HAL_OK)
+    {
+        // 成功提交到硬件邮箱
+        can_tx_submit_count++;
+        submitted = true;
+    }
+
+    __set_PRIMASK(primask);
+
+    return submitted;
 }
 
 void BSP_CAN_TxCompleteCallback(CAN_HandleTypeDef *hcan)
 {
+    // 当前统计两条 CAN 的合计，不区分总线
     (void)hcan;
     can_tx_complete_count++;
 }
@@ -163,89 +186,54 @@ void BSP_CAN_TxCompleteCallback(CAN_HandleTypeDef *hcan)
 void BSP_CAN_ErrorCallback(CAN_HandleTypeDef *hcan)
 {
     const uint32_t errors = HAL_CAN_GetError(hcan);
-    static constexpr uint32_t arbitration_errors[3] = {
-        HAL_CAN_ERROR_TX_ALST0, HAL_CAN_ERROR_TX_ALST1, HAL_CAN_ERROR_TX_ALST2};
-    static constexpr uint32_t transmit_errors[3] = {
-        HAL_CAN_ERROR_TX_TERR0, HAL_CAN_ERROR_TX_TERR1, HAL_CAN_ERROR_TX_TERR2};
-    for (uint8_t i = 0U; i < 3U; ++i)
+
+    // 下标 0、1、2 分别对应三个发送邮箱
+    static const uint32_t arbitration_errors[3] = {HAL_CAN_ERROR_TX_ALST0,HAL_CAN_ERROR_TX_ALST1,HAL_CAN_ERROR_TX_ALST2};
+    static const uint32_t transmit_errors[3] = {HAL_CAN_ERROR_TX_TERR0,HAL_CAN_ERROR_TX_TERR1,HAL_CAN_ERROR_TX_TERR2};
+
+    for (uint32_t i = 0U; i < 3U; i++)
     {
-        if ((errors & arbitration_errors[i]) != 0U) { can_tx_arbitration_lost_count++; }
-        if ((errors & transmit_errors[i]) != 0U) { can_tx_error_count++; }
+        if ((errors & arbitration_errors[i]) != 0U)
+        {
+            can_tx_arbitration_lost_count++;
+        }
+        if ((errors & transmit_errors[i]) != 0U)
+        {
+            can_tx_error_count++;
+        }
+        // 清除这个邮箱已经统计过的软件错误标志
+        hcan->ErrorCode &= ~(arbitration_errors[i] | transmit_errors[i]);
     }
-    if ((errors & HAL_CAN_ERROR_RX_FOV0) != 0U) { can_rx_overrun_count++; }
 
-    // HAL 的错误位会累积；消费已计数的位，避免下一次回调重复计数。
-    hcan->ErrorCode &= ~(HAL_CAN_ERROR_TX_ALST0 | HAL_CAN_ERROR_TX_ALST1 |
-                         HAL_CAN_ERROR_TX_ALST2 | HAL_CAN_ERROR_TX_TERR0 |
-                         HAL_CAN_ERROR_TX_TERR1 | HAL_CAN_ERROR_TX_TERR2 |
-                         HAL_CAN_ERROR_RX_FOV0);
-}
-
-void BSP_CAN_RxFifo0Callback(CAN_HandleTypeDef *hcan)
-{
-    CAN_RxHeaderTypeDef header;
-    uint8_t data[8];
-
-    /* ★ 先查 fill level 再取。
-     *   原来的写法是"取到失败为止"，而 FIFO 空时 HAL 会把
-     *   HAL_CAN_ERROR_PARAM 记进 hcan->ErrorCode（stm32f4xx_hal_can.c:1524）——
-     *   等于每次正常接收都在污染错误状态，以后真出错就分不出来了。
-     *   （硬件 FIFO 只有 3 格，但本循环由"当前填充量"驱动：处理期间新到的帧
-     *     会让它继续转，所以不天然有界 —— 当前 4 个电调 @1kHz 每轮只有几帧；
-     *     将来总线挂满（如加了多路设备）要在这里加单次处理预算） */
-    while (HAL_CAN_GetRxFifoFillLevel(hcan, CAN_RX_FIFO0) > 0U)
+    if ((errors & HAL_CAN_ERROR_RX_FOV0) != 0U)
     {
-        if (HAL_CAN_GetRxMessage(hcan, CAN_RX_FIFO0, &header, data) != HAL_OK)
-        {
-            return;                     /* 真取失败：剩下的交给下一次中断 */
-        }
-
-        /* ★ 只认标准 ID 的数据帧：
-         *   · 扩展帧：HAL 只填 ExtId，StdId 留着上一帧的残留值
-         *     （stm32f4xx_hal_can.c:1546），拿它比对可能误命中别的设备
-         *   · 远程帧：数据区不是真实数据，当电调反馈解析就是垃圾 */
-        if (header.IDE != CAN_ID_STD || header.RTR != CAN_RTR_DATA)
-        {
-            continue;
-        }
-
-        for (uint8_t i = 0; i < can_device_count; i++)
-        {
-            Struct_CAN_Device *device = &can_devices[i];
-            if (device->CAN_Handler->Instance == hcan->Instance &&
-                device->Rx_ID == header.StdId)
-            {
-                device->Rx_Count++;
-                device->Callback_Function(device->Id, data, header.DLC);
-            }
-        }
+        can_rx_overrun_count++;
     }
+
+    //清除已经统计过的这一个软件错误标志
+    hcan->ErrorCode &= ~HAL_CAN_ERROR_RX_FOV0;
 }
 
 void BSP_CAN_Service_PeriodElapsedCallback(CAN_HandleTypeDef *hcan)
 {
-    if (hcan == nullptr || hcan->Instance == nullptr) { return; }
-
-    /* bus-off 计数用【边沿】判定，不能用"当前是否 bus-off"：
-     * CubeMX 里 AutoBusOff 打开后硬件会自己恢复（约 1.4ms @1Mbps），
-     * BOFF 位只反映此刻状态，只有 0→1 的那一下才算一次故障。
-     * （若 AutoBusOff 是关的，BOFF 会一直是 1 —— 那是"卡死在 bus-off"，
-     *   值应该是 1 不是几千，一眼能看出来区别） */
-    const uint8_t bus_index = (hcan->Instance == CAN1) ? 0U : 1U;
-    const bool bus_off_now = (hcan->Instance->ESR & CAN_ESR_BOFF) != 0U;
+    // 下标 0 对应 CAN1，下标 1 对应 CAN2
+    const uint32_t bus_index = (hcan->Instance == CAN1) ? 0U : 1U;
+    // 读取当前硬件状态
+    const uint32_t esr = hcan->Instance->ESR;
+    const bool bus_off_now = (esr & CAN_ESR_BOFF) != 0U;
+    // 上次正常、本次 bus-off，才增加一次计数
     if (bus_off_now && !can_in_bus_off[bus_index])
     {
         can_bus_off_count++;
     }
+    // 保存本次状态，供下一次巡检比较
     can_in_bus_off[bus_index] = bus_off_now;
 
-    /* LEC = 最近一次总线错误的原因（★ 粘滞位：硬件不清零，读到的是
-     *   自上电以来最近一次，不代表"此刻正在错"）：
-     *   1=位填充 2=格式 3=ACK 4=隐性位 5=显性位 6=CRC
-     * 最常见的是 3（ACK 错）：总线上没有第二个节点应答 ——
-     * 电调没上电、线没接、终端电阻缺失，都会报这个。 */
-    const uint32_t lec = (hcan->Instance->ESR & CAN_ESR_LEC) >> CAN_ESR_LEC_Pos;
-    if (lec != 0U)
+    // 取出 ESR 中的最近错误码
+    const uint32_t lec =(esr & CAN_ESR_LEC) >> CAN_ESR_LEC_Pos;
+
+    // 只记录实际的总线错误，保留最近一次观察到的错误码
+    if (lec >= 1U && lec <= 6U)
     {
         can_last_lec = lec;
     }

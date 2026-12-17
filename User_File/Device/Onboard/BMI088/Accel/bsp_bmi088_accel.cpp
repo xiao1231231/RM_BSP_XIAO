@@ -16,26 +16,20 @@
 
 /* Private variables ---------------------------------------------------------*/
 
-/** 标准重力加速度（上海地区的常用取值） */
-const float GRAVITY_ACCELERATION = 9.8015f;
+/** 标准重力加速度（重庆地区的常用取值） */
+const float GRAVITY_ACCELERATION = 9.7914f;
 
 /** 温度合理区间 + 单帧最大跳变：越界的判野值，防止一个坏帧污染零偏估计 */
 static constexpr float BMI088_TEMPERATURE_MIN = -40.0f;
 static constexpr float BMI088_TEMPERATURE_MAX = 85.0f;
 static constexpr float BMI088_TEMPERATURE_MAX_STEP = 5.0f;
 static uint32_t BMI088_Temperature_Outlier_Counter = 0U;
-static uint32_t BMI088_Accel_Invalid_Counter = 0U;
 
 /* Function prototypes -------------------------------------------------------*/
 
 uint32_t Class_BMI088_Accel::Get_Temperature_Outlier_Counter() const
 {
     return (BMI088_Temperature_Outlier_Counter);
-}
-
-uint32_t Class_BMI088_Accel::Get_Accel_Invalid_Counter() const
-{
-    return (BMI088_Accel_Invalid_Counter);
 }
 
 bool Class_BMI088_Accel::Get_Temperature_Valid_Flag() const
@@ -61,13 +55,14 @@ Struct_BMI088_Accel_Temperature_State Class_BMI088_Accel::Get_Temperature_State(
     const uint32_t primask = __get_PRIMASK();
     __disable_irq();
     __DMB();
-    state.Now_Timestamp_Us = Sys_Get_Micros();
     state.Last_Valid_Timestamp_Us = Temperature_Last_Valid_Timestamp;
     state.Temperature = Now_Temperature;
     const bool raw_valid = Temperature_Valid_Flag;
     __DMB();
     __set_PRIMASK(primask);
 
+    // Sys_Get_Micros() 自带临界区，复制完温度快照后再取时。
+    state.Now_Timestamp_Us = Sys_Get_Micros();
     if (raw_valid)
     {
         const uint64_t age_us = state.Now_Timestamp_Us >= state.Last_Valid_Timestamp_Us
@@ -97,11 +92,14 @@ bool Class_BMI088_Accel::Init()
     Activate_Pin_State = GPIO_PIN_RESET;
 
     /* ── 恒温初始化（照 basic_framework 的 C 板参数，见 .h 里的换算说明）── */
-    PID_Temperature.Init(HEATER_KP, HEATER_KI, 0.0f,
-                         0.0f,
-                         HEATER_I_OUT_MAX,
-                         HEATER_OUT_MAX,
-                         HEATER_D_T);
+    Struct_PID_Config heater_pid_config;
+    heater_pid_config.K_P = HEATER_KP;
+    heater_pid_config.K_I = HEATER_KI;
+    heater_pid_config.K_D = 0.0f;
+    heater_pid_config.I_Out_Max = HEATER_I_OUT_MAX;
+    heater_pid_config.Out_Max = HEATER_OUT_MAX;
+    heater_pid_config.D_T = HEATER_D_T;
+    PID_Temperature.Init(heater_pid_config);
     /* 启动加热 PWM，Compare 从 0 开始（上电不加热，等 PID 接管）。
      * 启动失败就把恒温关掉 —— IMU 没有恒温也能跑，只是温漂大一点。 */
     Heater_Enable = (HAL_TIM_PWM_Start(BMI088_HEAT_TIM, BMI088_HEAT_CHANNEL) == HAL_OK);
@@ -158,7 +156,7 @@ bool Class_BMI088_Accel::Init()
     }
 
     // 预读一次数据：让第一帧就是有效值，而不是开机瞬间的 0
-    Read_Multi_Register(offsetof(Struct_BMI088_Accel_Register, ACC_X_RO), 6);
+    (void)SPI_Request_Accel();
     Sys_Delay_S(0.1f);
     return true;
 }
@@ -181,23 +179,15 @@ void Class_BMI088_Accel::SPI_RxCpltCallback()
         Vector_Raw_Accel[1][0] = (float) (Register.ACC_Y_RO) / 32768.0f * (1 << (BMI088_ACCEL_RANGE + 1)) * 1.5f * GRAVITY_ACCELERATION;
         Vector_Raw_Accel[2][0] = (float) (Register.ACC_Z_RO) / 32768.0f * (1 << (BMI088_ACCEL_RANGE + 1)) * 1.5f * GRAVITY_ACCELERATION;
 
-        if (Basic_Math_Is_Invalid_Float(Vector_Raw_Accel[0][0]) || Basic_Math_Is_Invalid_Float(Vector_Raw_Accel[1][0]) || Basic_Math_Is_Invalid_Float(Vector_Raw_Accel[2][0]))
-        {
-            Valid_Flag = false;
-            BMI088_Accel_Invalid_Counter++;
-        }
-        else
-        {
-            Valid_Flag = true;
-        }
+        Valid_Flag = true;
     }
     else if (spi_init_address == offsetof(Struct_BMI088_Accel_Register, TEMP_MSB_RO))
     {
-        // 温度：12 位，0.125°C/LSB，23°C 偏移
+        // 温度：11 位，0.125°C/LSB，23°C 偏移
         int16_t raw_temperature = static_cast<int16_t>(Register.TEMP_MSB_RO << 3 | Register.TEMP_LSB_RO >> 5);
         if ((raw_temperature & 0x0400) != 0)
         {
-            raw_temperature -= 1 << 11;      // 12 位补码 → 有符号
+            raw_temperature -= 1 << 11;      // 11 位补码 → 有符号
         }
         const float temperature = 23.0f + static_cast<float>(raw_temperature) * 0.125f;
 
@@ -286,19 +276,19 @@ void Class_BMI088_Accel::Heater_Control()
     }
 
     const Struct_BMI088_Accel_Temperature_State state = Get_Temperature_State();
-    if (!state.Data_Valid || Basic_Math_Is_Invalid_Float(state.Temperature))
+    if (!state.Data_Valid)
     {
         __HAL_TIM_SET_COMPARE(BMI088_HEAT_TIM, BMI088_HEAT_CHANNEL, 0U);
         Heater_PWM_Compare = 0U;
         return;
     }
 
-    PID_Temperature.Set_Target(HEATER_TARGET_TEMPERATURE);
-    PID_Temperature.Set_Now(state.Temperature);
-    PID_Temperature.TIM_Calculate_PeriodElapsedCallback();
+    const float pid_out = PID_Temperature.Calculate(
+        HEATER_TARGET_TEMPERATURE,
+        state.Temperature);
 
     /* PID 输出即 PWM Compare（0~9999），负值截为 0（只能加热不能制冷） */
-    const float out = Basic_Math_Constrain(PID_Temperature.Get_Out(), 0.0f, HEATER_OUT_MAX);
+    const float out = Basic_Math_Constrain(pid_out, 0.0f, HEATER_OUT_MAX);
     Heater_PWM_Compare = (uint32_t)out;
     __HAL_TIM_SET_COMPARE(BMI088_HEAT_TIM, BMI088_HEAT_CHANNEL, Heater_PWM_Compare);
 }
@@ -316,21 +306,6 @@ void Class_BMI088_Accel::Read_Single_Register(const uint8_t &Register_Address) c
 
     SPI_Transmit_Receive_Data(SPI_Manage_Object->SPI_Handler, CS_GPIO_Port, CS_Pin,
                               Activate_Pin_State, tx_data, sizeof(tx_data), 1);
-}
-
-/** @brief 读多个寄存器（异步） */
-void Class_BMI088_Accel::Read_Multi_Register(const uint8_t &Register_Address, const uint32_t &Rx_Length) const
-{
-    constexpr uint32_t tx_length = 2U;
-    if (Rx_Length > (SPI_BUFFER_SIZE - tx_length))
-    {
-        return;
-    }
-    uint8_t tx_data[2] = {};
-    tx_data[0] = static_cast<uint8_t>(Register_Address | BMI088_ACCEL_READ_MASK);
-
-    SPI_Transmit_Receive_Data(SPI_Manage_Object->SPI_Handler, CS_GPIO_Port, CS_Pin,
-                              Activate_Pin_State, tx_data, sizeof(tx_data), static_cast<uint16_t>(Rx_Length));
 }
 
 /** @brief 写单个寄存器 */

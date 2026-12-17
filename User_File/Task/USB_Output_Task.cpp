@@ -1,6 +1,8 @@
 #include "cmsis_os2.h"
 #include "sys_debug.h"
-#include "sys_attitude.h"
+#include "can.h"
+#include "dm4340_control.h"
+#include "sys_timestamp.h"
 
 volatile uint32_t usb_output_overrun_count = 0;
 
@@ -10,33 +12,30 @@ extern "C" void USB_Output_Task(void *argument)
 
     uint32_t wake = osKernelGetTickCount();
 
-    constexpr float rad_to_deg = 57.29577951f;
+    // rad/s 转换为 rpm
+    constexpr float radps_to_rpm = 60.0f / (2.0f * 3.1415926f);
 
     for (;;)
     {
-        // 整帧读取；姿态未就绪或样本过期时不输出。
-        Struct_Attitude attitude = {};
-        // 回执不依赖姿态有效；本轮有文本时让波形让位。
-        if (!USB_Send_Pending() && Attitude_Get_Snapshot(&attitude))
+        // 创建电机反馈快照
+        Struct_DM4340_Feedback feedback = {};
+
+        // 优先发送待处理回执，读取最近50ms内的有效反馈
+        if (!USB_Send_Pending() && DM4340_Motor_Get_Feedback(&hcan1, 0x01U, feedback) && Sys_Get_Micros() - feedback.Last_Rx_Time_Us <= 50000ULL)
         {
-            // 第 1～3 项：VQF 解算的 Roll、Pitch、Yaw，单位度。
-            // 第 4～6 项：安装机体系 X、Y、Z 角速度，未扣零偏，rad/s 转为度/秒。
-            USB_Printf("data:%.3f,%.3f,%.3f,%.3f,%.3f,%.3f",
-                       (double)attitude.Roll,
-                       (double)attitude.Pitch,
-                       (double)attitude.Yaw,
-                       (double)(attitude.Gyro[0] * rad_to_deg),
-                       (double)(attitude.Gyro[1] * rad_to_deg),
-                       (double)(attitude.Gyro[2] * rad_to_deg));
+            // 获取电机实际转速
+            const float rpm = feedback.Measure.Velocity_Radps * radps_to_rpm;
+
+            // USB输出实际转速
+            USB_Printf("data:%.3f", (double)rpm);
         }
 
-        // 每 5ms 调度一次；USB 忙时丢包，输出最高 200Hz。
+        // 每5ms调度一次，输出最高200Hz
         wake += 5U;
         const uint32_t now_tick = osKernelGetTickCount();
 
         if ((int32_t)(now_tick - wake) >= 0)
         {
-            // 统计跳过的 5ms 输出周期数
             usb_output_overrun_count +=
                 (now_tick - wake) / 5U + 1U;
 

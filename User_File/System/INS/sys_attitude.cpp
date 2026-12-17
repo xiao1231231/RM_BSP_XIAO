@@ -17,7 +17,7 @@
 #include "bsp_flash.h"      /* 零偏标定的 Flash 存储 */
 #include "sys_debug.h"      /* USB_Post_Printf —— 提交标定回执 */
 #include "sys_timestamp.h"  /* 样本新鲜度使用单调微秒时间 */
-#include "Motor_Task.h"     /* 控制任务发布空闲状态并确认保存前停机 */
+#include "Motor_Task.h"     /* Flash 保存前的维护请求与发送完成握手 */
 #include "callback.h"       /* SPI1_Callback */
 #include "spi.h"            /* hspi1 —— BMI088 挂在这条 SPI 上 */
 
@@ -40,17 +40,19 @@ static bool Attitude_Sample_Is_Fresh(uint64_t sample_time_us)
  * 数据流（借鉴 26h循迹 的按键+标定状态机模式，但只保留必要环节）：
  *   KEY 模块（1kHz 扫描）检测到"长按 4 秒" → Attitude_Calibration_Request()
  *   Calibration_Task 每 1ms 推进 Attitude_Calibration_Service() 状态机，
- *     IDLE ──启动前拒绝检查（IMU 就绪？电机没在转？）──
+ *     IDLE：检查 IMU 是否就绪
  *         → SETTLE：启动后静置 2 秒
  *         → SAMPLING：收集 30000 个新样本（正常调度约 30s）
- *         → WAIT_STOP：控制任务确认零电流/失能帧已发送
- *         → SAVING：同步保存 Flash，期间暂停控制和加热
+ *         → WAIT_STOP：等待维护前本批 CAN 报文发送完成，保留原状态名
+ *         → SAVING：暂停任务调度和加热，同步保存 Flash
  *         → IDLE：提交 USB 结果回执；失败或中止也直接回到 IDLE
  *
- * 三道质量闸门（都是为了让写进 Flash 的数真的代表零偏）：
- *   ① 启动前：IMU 未就绪拒绝；有电机目标、输出或使能状态时拒绝
- *   ② 采样中：电机被启动 → 立即中止
- *   ③ 写入前：三轴标准差超限（板子被碰过）→ 拒绝写入
+ * 使用约定：调用方保证标定期间 IMU 静止，不下发机构运动指令，
+ * 并允许保存 Flash 时控制任务暂停。标定不根据电机活动状态拒绝或中止，
+ * 也不专门请求 DM4310 失能或重新使能。
+ *
+ * 采样检查：姿态有效且新鲜、序号更新、采样未超时；
+ * 三轴标准差超限时拒绝保存。标准差反映波动，不能代替调用方保证静止。
  *
  * 交互约定：
  *   · 长按不足 4 秒松开 = 放弃；标定进行中再按键不响应
@@ -66,7 +68,7 @@ enum Enum_Calibration_State
     CAL_IDLE = 0,       /* 无标定进行 */
     CAL_SETTLE,         /* 启动后的静置缓冲 */
     CAL_SAMPLING,       /* 静止采样中 */
-    CAL_WAIT_STOP,      /* 等待控制任务确认停机 */
+    CAL_WAIT_STOP,      /* 等待维护批次发送完成，保留原状态名 */
     CAL_SAVING,         /* 同步保存 Flash */
 };
 static Enum_Calibration_State s_Cal_State = CAL_IDLE;
@@ -76,19 +78,19 @@ enum Enum_Calibration_Fail
 {
     CAL_FAIL_NONE = 0U,
     CAL_FAIL_IMU_NOT_READY,     /* IMU 没初始化完 */
-    CAL_FAIL_MOTOR_ACTIVE,      /* 有电机目标、输出或使能状态 */
-    CAL_FAIL_MOTION,            /* 静止体检不过：采样期间被碰了 */
+    CAL_FAIL_MOTOR_ACTIVE,      /* 沿用原错误码：保存前维护握手未就绪 */
+    CAL_FAIL_MOTION,            /* 采样角速度波动超过标准差阈值 */
     CAL_FAIL_SAMPLE_TIMEOUT,    /* 采样超时：姿态帧不再更新（IMU 断流） */
     CAL_FAIL_FLASH,             /* 写 Flash 或读回校验失败 */
     CAL_FAIL_SAMPLE_STALE,      /* 姿态无效或样本过期 */
-    CAL_FAIL_STOP_TIMEOUT,      /* 停机帧未确认，禁止擦写 */
+    CAL_FAIL_STOP_TIMEOUT,      /* 维护批次发送确认超时，取消保存 */
 };
 static uint8_t s_Cal_Fail_Reason = CAL_FAIL_NONE;
 
 /* ── Welford 单遍均值/方差 ──
  * 为什么不用 sum += x：float 只有 7 位有效数字，3 万个量级相近的角速度
  * 朴素累加会持续舍入，均值被推歪；Welford 是增量式、数值稳定。
- * 附带收益：M2 直接给出标准差，用来做"采样期间确实静止"的体检。 */
+ * M2 用于计算标准差，评估采样期间的角速度波动。 */
 static uint32_t s_Cal_Count = 0U;
 static float s_Cal_Mean[3] = {0.0f, 0.0f, 0.0f};
 static float s_Cal_M2[3] = {0.0f, 0.0f, 0.0f};
@@ -132,7 +134,7 @@ static void Calibration_Welford_Update(const float gyro[3])
     }
 }
 
-/** 三轴标准差的最大值（写入前的静止体检） */
+/** 三轴标准差的最大值，用于保存前的角速度波动检查 */
 static float Calibration_Max_Std(void)
 {
     float max_std = 0.0f;
@@ -179,12 +181,6 @@ void Attitude_Calibration_Service(void)
             USB_Post_Printf("cal:reject,imu_not_ready");
             return;
         }
-        if (!Motor_Control_Is_Idle())
-        {
-            s_Cal_Fail_Reason = CAL_FAIL_MOTOR_ACTIVE;
-            USB_Post_Printf("cal:reject,motor_active");
-            return;
-        }
 
         s_Cal_Count = 0U;
         s_Cal_Mean[0] = s_Cal_Mean[1] = s_Cal_Mean[2] = 0.0f;
@@ -217,12 +213,7 @@ void Attitude_Calibration_Service(void)
 
     case CAL_SAMPLING:
     {
-        /* 采样中途电机被启动 → 立刻中止（板子不安静，数据不可信） */
-        if (!Motor_Control_Is_Idle())
-        {
-            Calibration_Fail(CAL_FAIL_MOTOR_ACTIVE, "cal:abort,motor_active");
-            break;
-        }
+
 
         /* 采样超时：IMU 断流/故障时凑不满 3 万帧，到点中止而不是无限等 */
         if (osKernelGetTickCount() - s_Cal_Tick_Start >= CAL_SAMPLE_TIMEOUT_MS)
@@ -256,7 +247,7 @@ void Attitude_Calibration_Service(void)
 
         if (s_Cal_Count >= CAL_TOTAL_SAMPLES)
         {
-            /* 静止体检：标准差超限 = 期间被碰过，拒绝写入 */
+            /* 角速度波动超限时拒绝保存；静止条件仍由调用方保证。 */
             if (Calibration_Max_Std() > CAL_MAX_STD_RAD_S)
             {
                 Calibration_Fail(CAL_FAIL_MOTION, "cal:abort,motion");
@@ -284,7 +275,7 @@ void Attitude_Calibration_Service(void)
 
     case CAL_SAVING:
     {
-        /* 控制任务已经停止输出；擦除前再检查姿态与停机确认。 */
+        /* 维护批次已发送完成；擦除前再检查姿态与维护就绪状态。 */
         Struct_Attitude sample;
         if (!Attitude_Get_Snapshot(&sample))
         {
@@ -298,7 +289,7 @@ void Attitude_Calibration_Service(void)
         }
         const float temperature = BSP_BMI088.Get_Temperature();
 
-        // 停机确认后禁止任务切换；中断仍开放，HAL 超时计时仍可工作。
+        // 维护就绪后暂停任务调度；Flash 擦写仍可能延迟中断响应。
         const int32_t kernel_lock = osKernelLock();
         if (kernel_lock < 0)
         {

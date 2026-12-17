@@ -1,151 +1,141 @@
-/**
- * @file    sys_debug.cpp
- * @brief   调试输出实现 —— 格式化 + 指定通道发送（统一接口）
- *
- * @note    本文件刻意【没有】日志函数：调试通道上只允许出现调用者明确要发的内容。
- *          两条发送链路共用同一套格式化（FireWater 一帧 = 一行"前缀:数值,..."）：
- *            UART_Printf(huart, ...) → UART_Transmit_Data（BSP：拷贝 + 启动 DMA）
- *            USB_Printf(...)         → USB_Transmit      （BSP：交协议栈，忙则丢）
- *          USB 输出节拍由 USB_Output_Task 控制，其他任务可提交待发回执。
- */
-
-/* Includes ------------------------------------------------------------------*/
-
 #include "sys_debug.h"
+#include "bsp_uart.h"
+#include "bsp_usb.h"
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
 
-#include "bsp_uart.h"       /* UART_Transmit_Data */
-#include "bsp_usb.h"        /* USB_Transmit */
-
-#include <stdio.h>          /* vsnprintf */
-#include <stdarg.h>         /* va_list */
-#include <string.h>         /* strlen */
-
-// ponytail: 只保留最新一条待发文本；需要保留连续多条时改用队列。
-static char s_USB_Pending_Line[DEBUG_LINE_MAX];
-static uint16_t s_USB_Pending_Length = 0U;
-static uint32_t s_USB_Pending_Sequence = 0U;
-
-/* Private functions ---------------------------------------------------------*/
-
-/**
- * @brief 格式化一行 + 补 "\r\n"，返回实际写入的字节数
- * @note  ① 参数包必须经这层函数转给 vsnprintf —— __VA_ARGS__ 只能在宏里展开；
- *        ② ★ 必须【保证】行尾有 \r\n —— FireWater 靠换行分帧，
- *          缺了换行两帧粘连，上位机解析直接出错。空间不足先截断正文腾位。
- */
-static uint16_t debug_format_line(char *Buf, size_t Size, const char *Fmt, va_list Ap)
+struct Pending_USB_Line
 {
-  vsnprintf(Buf, Size, Fmt, Ap);
+    char text[DEBUG_LINE_MAX];
+    uint16_t length;//要发送的字节数
+    uint32_t sequence;//回执的序号，每次换成新回执就加一
+};
+static Pending_USB_Line pending_usb_line = {};
 
-  size_t used = strlen(Buf);
-  if (used > Size - 3U)
-  {
-    used = Size - 3U;
-  }
-  Buf[used++] = '\r';
-  Buf[used++] = '\n';
-  Buf[used]   = '\0';
-  return (uint16_t)used;
+
+//共用的格式化函数
+//把格式串和数值变成一条可以发送的文本
+//在正文后补上 \r\n 对齐vofa的波形协议
+static uint16_t Format_Debug_Line(char *line, uint16_t capacity, const char *format, va_list args)
+{
+    constexpr uint16_t line_ending_length = 2U;
+    const uint16_t text_buffer_capacity = capacity - line_ending_length;
+    const int format_result = vsnprintf(line, text_buffer_capacity, format, args);
+    if (format_result < 0)
+    {
+        return 0U;
+    }
+    const uint16_t text_length = static_cast<uint16_t>(strlen(line));
+    const uint16_t send_length = text_length + line_ending_length;
+    line[text_length] = '\r';
+    line[text_length + 1U] = '\n';
+    line[send_length] = '\0';
+    return send_length;
 }
 
-/* Function prototypes -------------------------------------------------------*/
-
-void UART_Printf(UART_HandleTypeDef *huart, const char *Fmt, ...)
+//UART发送函数
+void UART_Printf(UART_HandleTypeDef *huart, const char *format, ...)
 {
-  if (huart == NULL || Fmt == NULL)
-  {
-    return;
-  }
+    if (format == nullptr)
+    {
+        return;
+    }
+    char line[DEBUG_LINE_MAX];
+    va_list args;
+    va_start(args, format);
+    const uint16_t send_length = Format_Debug_Line(line, DEBUG_LINE_MAX, format, args);
+    va_end(args);
 
-  char line[DEBUG_LINE_MAX];
-
-  va_list ap;
-  va_start(ap, Fmt);
-  const uint16_t used = debug_format_line(line, sizeof(line), Fmt, ap);
-  va_end(ap);
-
-  /* 非阻塞 + 忙时丢弃 —— 绝不拖住调用者 */
-  (void)UART_Transmit_Data(huart, (uint8_t *)line, used);
+    if(send_length == 0U)
+    {
+        return;
+    }
+    uint8_t *bytes = reinterpret_cast<uint8_t *>(line);
+    (void)UART_Transmit_Data(huart, bytes, send_length);
 }
 
-void USB_Printf(const char *Fmt, ...)
+//USB发送函数
+void USB_Printf(const char *format, ...)
 {
-  if (Fmt == NULL)
-  {
-    return;
-  }
+    if (format == nullptr)
+    {
+        return;
+    }
+    char line[DEBUG_LINE_MAX];
+    va_list args;
+    va_start(args, format);
+    const uint16_t send_length = Format_Debug_Line(line, DEBUG_LINE_MAX, format, args);
+    va_end(args);
 
-  char line[DEBUG_LINE_MAX];
-
-  va_list ap;
-  va_start(ap, Fmt);
-  const uint16_t used = debug_format_line(line, sizeof(line), Fmt, ap);
-  va_end(ap);
-
-  /* USB 未连接电脑时底层按忙处理、本包丢弃 —— 不阻塞也不崩溃 */
-  (void)USB_Transmit((const uint8_t *)line, used);
+    if (send_length == 0U)
+    {
+        return;
+    }
+    const uint8_t *bytes = reinterpret_cast<const uint8_t *>(line);
+    (void)USB_Transmit(bytes, send_length);
 }
 
-void USB_Post_Printf(const char *Fmt, ...)
+//负责把一行文本存起来，等 USB 输出任务来取
+void USB_Post_Printf(const char *format, ...)
 {
-  if (Fmt == NULL)
-  {
-    return;
-  }
+    if (format == nullptr)
+    {
+        return;
+    }
+    char line[DEBUG_LINE_MAX];
+    va_list args;
+    va_start(args, format);
+    const uint16_t send_length = Format_Debug_Line(line, DEBUG_LINE_MAX, format, args);
+    va_end(args);
+    if (send_length == 0U)
+    {
+        return;
+    }
 
-  char line[DEBUG_LINE_MAX];
+    const uint32_t saved_primask = __get_PRIMASK();
+    __disable_irq();
 
-  va_list ap;
-  va_start(ap, Fmt);
-  const uint16_t used = debug_format_line(line, sizeof(line), Fmt, ap);
-  va_end(ap);
+    memcpy(pending_usb_line.text, line, send_length);
+    pending_usb_line.length = send_length;
+    ++pending_usb_line.sequence;
 
-  // 格式化完成后，再短暂保护共享缓冲
-  const uint32_t primask = __get_PRIMASK();
-  __disable_irq();
-
-  memcpy(s_USB_Pending_Line, line, used);
-  s_USB_Pending_Length = used;
-  s_USB_Pending_Sequence++;
-
-  __DMB();
-  __set_PRIMASK(primask);
+    __set_PRIMASK(saved_primask);
 }
 
 bool USB_Send_Pending(void)
 {
-  char line[DEBUG_LINE_MAX];
+    char line[DEBUG_LINE_MAX];
+    //短暂关中断，把正文、长度和序号一起复制出来。长度为 0 时，memcpy 复制零字节，随后返回 false，输出任务可以发波形。
+    const uint32_t read_primask = __get_PRIMASK();
+    __disable_irq();
 
-  const uint32_t primask = __get_PRIMASK();
-  __disable_irq();
+    const uint16_t send_length = pending_usb_line.length;
+    const uint32_t receipt_sequence = pending_usb_line.sequence;
+    memcpy(line, pending_usb_line.text, send_length);
 
-  const uint16_t length = s_USB_Pending_Length;
-  const uint32_t sequence = s_USB_Pending_Sequence;
+    __set_PRIMASK(read_primask);
 
-  if (length != 0U)
-  {
-    memcpy(line, s_USB_Pending_Line, length);
-  }
+    //恢复中断后再调用 USB_Transmit()。USB 忙时直接返回 true，这轮先跳过波形，回执留到下轮重试。
+    if (send_length == 0U)
+    {
+        return false;
+    }
 
-  __DMB();
-  __set_PRIMASK(primask);
+    const uint8_t *bytes = reinterpret_cast<const uint8_t *>(line);
+    if (!USB_Transmit(bytes, send_length))
+    {
+        return true;
+    }
 
-  if (length == 0U)
-  {
-    return false;
-  }
-
-  // 忙时保留回执，下轮重试；只清掉本次发送的版本，不覆盖新提交的文本。
-  if (USB_Transmit((const uint8_t *)line, length))
-  {
     const uint32_t clear_primask = __get_PRIMASK();
     __disable_irq();
-    if (s_USB_Pending_Sequence == sequence)
+    //只清除刚提交的回执，保留期间新写入的回执。
+    //假如刚提交的是第 7 条，但共享缓冲里已经换成第 8 条，序号就对不上，第 8 条继续等下轮发送。
+    if(pending_usb_line.sequence == receipt_sequence)
     {
-      s_USB_Pending_Length = 0U;
+        pending_usb_line.length = 0U;
     }
-    __DMB();
     __set_PRIMASK(clear_primask);
-  }
-  return true;
+    return true;
 }

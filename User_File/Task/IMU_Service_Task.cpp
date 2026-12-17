@@ -65,8 +65,7 @@ extern "C" void IMU_Service_Task(void *argument)
         );
 
         // 等待超时属于预期情况；只在成功收到通知时续传。
-        if ((flags & osFlagsError) == 0U &&
-            (flags & 0x0002U) != 0U)
+        if ((flags & osFlagsError) == 0U)
         {
             BSP_BMI088.BMI088_Service_Transfer(true);
         }
